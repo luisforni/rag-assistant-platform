@@ -3,9 +3,9 @@
 # ============================================================
 .PHONY: help install dev test lint format build up down logs migrate
 
-BACKEND_DIR  := backend
-FRONTEND_DIR := frontend
-BOT_DIR      := teams-bot
+BACKEND_DIR  := rag-assistant-platform-backend
+FRONTEND_DIR := rag-assistant-platform-frontend
+BOT_DIR      := rag-assistant-platform-teams-bot
 
 # ─── Help ────────────────────────────────────────────────────
 help:
@@ -96,3 +96,19 @@ dev-flower: ## Run Flower monitoring UI
 env: ## Copy .env.example to .env
 	cp .env.example .env
 	@echo "⚠️  Edit .env and fill in secrets before running."
+
+# ─── Subtree mirrors ─────────────────────────────────────────
+# Syncs each module folder → its individual GitHub repo.
+# Run after committing changes to the monorepo.
+
+subtree-push-backend: ## Push backend changes to mirror repo
+	git subtree push --prefix=$(BACKEND_DIR) backend main
+
+subtree-push-frontend: ## Push frontend changes to mirror repo
+	git subtree push --prefix=$(FRONTEND_DIR) frontend main
+
+subtree-push-bot: ## Push teams-bot changes to mirror repo
+	git subtree push --prefix=$(BOT_DIR) teams-bot main
+
+subtree-push-all: subtree-push-backend subtree-push-frontend subtree-push-bot ## Sync all modules to their mirror repos
+	@echo "✓ All module mirrors updated."
