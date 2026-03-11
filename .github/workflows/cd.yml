@@ -54,7 +54,7 @@ jobs:
       - name: Build & push backend
         uses: docker/build-push-action@v5
         with:
-          context: backend
+          context: rag-assistant-platform-backend
           push: true
           tags: ${{ steps.meta-backend.outputs.tags }}
           labels: ${{ steps.meta-backend.outputs.labels }}
@@ -75,7 +75,7 @@ jobs:
       - name: Build & push frontend
         uses: docker/build-push-action@v5
         with:
-          context: frontend
+          context: rag-assistant-platform-frontend
           push: true
           tags: ${{ steps.meta-frontend.outputs.tags }}
           labels: ${{ steps.meta-frontend.outputs.labels }}
@@ -96,7 +96,7 @@ jobs:
       - name: Build & push teams-bot
         uses: docker/build-push-action@v5
         with:
-          context: teams-bot
+          context: rag-assistant-platform-teams-bot
           push: true
           tags: ${{ steps.meta-bot.outputs.tags }}
           labels: ${{ steps.meta-bot.outputs.labels }}
@@ -128,6 +128,12 @@ jobs:
       - name: Ensure namespace exists
         run: kubectl apply -f k8s/namespace.yaml
 
+      - name: Deploy ChromaDB
+        run: |
+          kubectl apply -n rag-platform -f k8s/chromadb-deployment.yaml
+          kubectl rollout status statefulset/chromadb \
+            -n rag-platform --timeout=120s
+
       - name: Run Alembic migrations
         run: |
           # Create a one-shot Job so we get proper completion tracking
@@ -157,6 +163,36 @@ jobs:
             --timeout=120s || \
             (kubectl logs -n rag-platform \
               -l job-name=alembic-migrate-${{ github.run_number }} && exit 1)
+
+      - name: Provision bot service account
+        run: |
+          # Idempotent: creates the bot user if absent, skips if already present.
+          cat <<EOF | kubectl apply -n rag-platform -f -
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: bot-service-account-${{ github.run_number }}
+            namespace: rag-platform
+          spec:
+            ttlSecondsAfterFinished: 300
+            backoffLimit: 0
+            template:
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: provision
+                    image: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-backend:${{ github.ref_name }}
+                    command: ["python", "scripts/create_service_account.py"]
+                    envFrom:
+                      - secretRef:
+                          name: rag-secrets
+          EOF
+          kubectl wait job/bot-service-account-${{ github.run_number }} \
+            -n rag-platform \
+            --for=condition=complete \
+            --timeout=60s || \
+            (kubectl logs -n rag-platform \
+              -l job-name=bot-service-account-${{ github.run_number }} && exit 1)
 
       - name: Update backend image
         run: |

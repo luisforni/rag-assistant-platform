@@ -79,5 +79,3 @@ class RAGBot extends ActivityHandler {
 }
 
 module.exports = { RAGBot };
-
-module.exports = { RAGBot };

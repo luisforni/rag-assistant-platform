@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { useAuth } from "../../hooks/useAuth";
 import { useNavigate, Link } from "react-router-dom";
+import RateLimitWarning from "../ui/RateLimitWarning";
 
 export default function Register() {
-  const { registerUser, loading, error } = useAuth();
+  const { registerUser, loading, error, rateLimitSecs } = useAuth();
   const navigate = useNavigate();
   const [form, setForm] = useState({
     email: "",
@@ -54,13 +55,14 @@ export default function Register() {
           {field("Password", "password", "password")}
           {field("Confirm password", "confirmPassword", "password")}
 
-          {(error || localError) && (
+          <RateLimitWarning retryAfterSecs={rateLimitSecs} />
+          {(error || localError) && !rateLimitSecs && (
             <p className="text-red-500 text-sm">{localError || error}</p>
           )}
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || rateLimitSecs > 0}
             className="w-full bg-blue-600 text-white py-2 rounded-lg font-semibold hover:bg-blue-700 disabled:opacity-50 transition"
           >
             {loading ? "Creating account…" : "Register"}

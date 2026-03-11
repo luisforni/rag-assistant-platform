@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import { sendMessage } from "../services/api";
 
 const BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000/api/v1";
@@ -6,8 +6,17 @@ const BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000/api/v1";
 export function useChat({ stream = true } = {}) {
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
+  // Seconds remaining on a 429 rate-limit cooldown (0 = no active limit).
+  const [rateLimitSecs, setRateLimitSecs] = useState(0);
   // Ref to cancel in-flight stream
   const abortRef = useRef(null);
+
+  // Count down rateLimitSecs every second until it reaches 0.
+  useEffect(() => {
+    if (rateLimitSecs <= 0) return;
+    const id = setTimeout(() => setRateLimitSecs((s) => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(id);
+  }, [rateLimitSecs]);
 
   const send = useCallback(
     async (question) => {
@@ -70,7 +79,7 @@ export function useChat({ stream = true } = {}) {
             }
           }
         } catch (err) {
-          if (err.name !== "AbortError") {
+          if (err.name !== "AbortError" && err.message !== "RATE_LIMIT") {
             setMessages((prev) =>
               prev.map((m, i) =>
                 i === prev.length - 1
@@ -78,6 +87,9 @@ export function useChat({ stream = true } = {}) {
                   : m
               )
             );
+          } else if (err.message === "RATE_LIMIT") {
+            // Remove the placeholder assistant bubble — rate-limit banner will be shown instead.
+            setMessages((prev) => prev.slice(0, -1));
           }
         } finally {
           abortRef.current = null;
@@ -89,14 +101,20 @@ export function useChat({ stream = true } = {}) {
           const history = messages.map((m) => ({ role: m.role, content: m.content }));
           const { data } = await sendMessage(question, history);
           setMessages((prev) => [...prev, { role: "assistant", content: data.answer }]);
-        } catch {
-          setMessages((prev) => [
-            ...prev,
-            {
-              role: "assistant",
-              content: "Sorry, I could not process your request. Please try again.",
-            },
-          ]);
+        } catch (err) {
+          if (err.isRateLimit) {
+            setRateLimitSecs(err.retryAfter ?? 60);
+            // Remove the user message so a re-send is clean after the cooldown.
+            setMessages((prev) => prev.slice(0, -1));
+          } else {
+            setMessages((prev) => [
+              ...prev,
+              {
+                role: "assistant",
+                content: "Sorry, I could not process your request. Please try again.",
+              },
+            ]);
+          }
         } finally {
           setLoading(false);
         }
@@ -112,6 +130,6 @@ export function useChat({ stream = true } = {}) {
 
   const clearHistory = useCallback(() => setMessages([]), []);
 
-  return { messages, loading, send, clearHistory, stopStreaming };
+  return { messages, loading, rateLimitSecs, send, clearHistory, stopStreaming };
 }
 

@@ -8,6 +8,9 @@ from sqlalchemy.orm import relationship
 
 from app.models.user import Base
 
+# Import Organization lazily to avoid circular-import issues at module level;
+# the FK string reference below is enough for SQLAlchemy to resolve it.
+
 
 class DocumentStatus(str, Enum):
     PENDING = "pending"
@@ -27,8 +30,16 @@ class Document(Base):
     status = Column(String, default=DocumentStatus.PENDING)
     chunk_count = Column(Integer, default=0)
     owner_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    # Nullable so pre-migration rows remain valid; set on every new upload.
+    org_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     error_message = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime(timezone=True), onupdate=lambda: datetime.now(timezone.utc))
 
     owner = relationship("User", backref="documents")
+    organization = relationship("Organization", foreign_keys=[org_id])

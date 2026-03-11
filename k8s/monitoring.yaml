@@ -1,0 +1,111 @@
+---
+# ServiceMonitor tells the Prometheus Operator to scrape the RAG backend.
+# Prerequisites: kube-prometheus-stack (or prometheus-operator) must be installed.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: rag-backend
+  namespace: rag-assistant          # change to match your deployment namespace
+  labels:
+    release: kube-prometheus-stack  # must match the Prometheus Operator label selector
+spec:
+  selector:
+    matchLabels:
+      app: rag-backend              # must match the backend Service label
+  namespaceSelector:
+    matchNames:
+      - rag-assistant
+  endpoints:
+    - port: http                    # named port on the backend Service
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+
+---
+# PrometheusRule defines alert rules evaluated by the Prometheus Operator.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: rag-assistant-alerts
+  namespace: rag-assistant
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: rag-assistant.rules
+      interval: 60s
+      rules:
+
+        # --- LLM Latency ---
+        - alert: RAGHighLLMLatency
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum(rate(llm_request_duration_seconds_bucket[5m])) by (le, model)
+            ) > 10
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High LLM response latency (p95 > 10 s)"
+            description: >
+              The 95th-percentile LLM request duration for model {{ $labels.model }}
+              has been above 10 seconds for 5 minutes. Current value: {{ $value | humanizeDuration }}.
+
+        # --- Document Indexing Failures ---
+        - alert: RAGDocumentIndexingFailures
+          expr: |
+            increase(document_processing_total{status="failed"}[5m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Document indexing failures detected"
+            description: >
+              {{ $value }} document(s) failed to be indexed in the last 5 minutes.
+              Check Celery worker logs for details.
+
+        # --- HTTP 5xx Error Rate ---
+        - alert: RAGHighErrorRate
+          expr: |
+            (
+              sum(rate(http_requests_total{status=~"5.."}[5m]))
+              /
+              sum(rate(http_requests_total[5m]))
+            ) > 0.05
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "High HTTP 5xx error rate (> 5 %)"
+            description: >
+              More than 5 % of requests are returning 5xx errors.
+              Current rate: {{ $value | humanizePercentage }}.
+
+        # --- Active SSE streams spike ---
+        - alert: RAGSSEStreamSpike
+          expr: active_sse_streams > 100
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Unusually high number of active SSE streams"
+            description: >
+              There are {{ $value }} active SSE streaming connections,
+              which may indicate a resource leak or unexpected load spike.
+
+        # --- RAG retrieval slowness ---
+        - alert: RAGSlowRetrieval
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum(rate(rag_retrieval_duration_seconds_bucket[5m])) by (le, org_id)
+            ) > 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Slow RAG retrieval (p95 > 3 s)"
+            description: >
+              Vector retrieval for org {{ $labels.org_id }} is taking more than 3 s
+              at the 95th percentile. Consider tuning ChromaDB or reducing fetch_k.

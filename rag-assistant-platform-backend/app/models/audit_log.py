@@ -19,6 +19,13 @@ class AuditLog(Base):
         nullable=True,
         index=True,
     )
+    # Organization the action was performed in (nullable for pre-org rows).
+    org_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     # e.g. "document.upload", "document.delete", "document.download", "auth.login"
     action = Column(String, nullable=False, index=True)
     resource_type = Column(String, nullable=True)   # "document", "user", …

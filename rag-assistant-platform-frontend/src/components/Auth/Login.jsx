@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { useAuth } from "../../hooks/useAuth";
 import { useNavigate, Link } from "react-router-dom";
+import RateLimitWarning from "../ui/RateLimitWarning";
 
 export default function Login() {
-  const { loginUser, loading, error } = useAuth();
+  const { loginUser, loading, error, rateLimitSecs } = useAuth();
   const navigate = useNavigate();
   const [form, setForm] = useState({ email: "", password: "" });
 
@@ -38,10 +39,11 @@ export default function Login() {
               onChange={(e) => setForm({ ...form, password: e.target.value })}
             />
           </div>
-          {error && <p className="text-red-500 text-sm">{error}</p>}
+          <RateLimitWarning retryAfterSecs={rateLimitSecs} />
+          {error && !rateLimitSecs && <p className="text-red-500 text-sm">{error}</p>}
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || rateLimitSecs > 0}
             className="w-full bg-blue-600 text-white py-2 rounded-lg font-semibold hover:bg-blue-700 disabled:opacity-50 transition"
           >
             {loading ? "Signing in…" : "Sign In"}

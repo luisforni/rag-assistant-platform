@@ -1,0 +1,93 @@
+# ChromaDB — vector store for RAG embeddings
+#
+# Uses a StatefulSet (not a Deployment) because ChromaDB writes its index to
+# disk; stable pod identity and a dedicated PVC prevent data loss during
+# rolling restarts.
+#
+# Internal access: http://chromadb:8000  (matches CHROMA_HOST / CHROMA_PORT in config.py)
+# ChromaDB is NOT exposed via Ingress — it is backend-internal only.
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: chromadb
+  namespace: rag-platform
+  labels:
+    app: chromadb
+spec:
+  serviceName: chromadb          # headless service name (see below)
+  replicas: 1                    # ChromaDB OSS is single-node; scale via managed service for HA
+  selector:
+    matchLabels:
+      app: chromadb
+  template:
+    metadata:
+      labels:
+        app: chromadb
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: chromadb
+          image: chromadb/chroma:latest
+          ports:
+            - containerPort: 8000
+              name: http
+          env:
+            - name: IS_PERSISTENT
+              value: "TRUE"
+            - name: ANONYMIZED_TELEMETRY
+              value: "FALSE"
+            - name: CHROMA_SERVER_HOST
+              value: "0.0.0.0"
+          volumeMounts:
+            - name: chroma-data
+              mountPath: /chroma/chroma
+          readinessProbe:
+            httpGet:
+              path: /api/v1/heartbeat
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/v1/heartbeat
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "2Gi"
+  volumeClaimTemplates:
+    - metadata:
+        name: chroma-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi        # adjust to expected index size
+
+---
+# ClusterIP Service — reachable as "chromadb:8000" inside the cluster,
+# matching the defaults in config.py (CHROMA_HOST=chromadb, CHROMA_PORT=8000)
+apiVersion: v1
+kind: Service
+metadata:
+  name: chromadb
+  namespace: rag-platform
+  labels:
+    app: chromadb
+spec:
+  type: ClusterIP
+  selector:
+    app: chromadb
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000

@@ -7,9 +7,9 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
-from app.api.deps import CurrentUser, DBSession
+from app.api.deps import ActiveOrg, CurrentUser, DBSession
 from app.core.config import settings
 from app.models.document import Document, DocumentStatus
 from app.services.audit_service import log_action
@@ -52,7 +52,7 @@ def _doc_to_out(d: Document) -> DocumentOut:
 
 @router.post("/upload", response_model=DocumentOut, status_code=status.HTTP_202_ACCEPTED)
 async def upload_document(
-    request: Request, file: UploadFile, current_user: CurrentUser, db: DBSession
+    request: Request, file: UploadFile, current_user: CurrentUser, active_org: ActiveOrg, db: DBSession
 ):
     """Upload a document and enqueue background indexing via Celery."""
     raw_name = Path(file.filename or "upload").name
@@ -79,12 +79,14 @@ async def upload_document(
         mime_type=mime_type,
         size_bytes=len(content),
         owner_id=current_user.id,
+        org_id=active_org.id,
         status=DocumentStatus.PENDING,
     )
     db.add(doc)
     log_action(
         db,
         user_id=str(current_user.id),
+        org_id=str(active_org.id),
         action="document.upload",
         resource_type="document",
         resource_id=doc_id,
@@ -93,7 +95,9 @@ async def upload_document(
     )
     await db.commit()
 
-    process_document.apply_async(args=[doc_id, str(dest), mime_type], task_id=doc_id)
+    process_document.apply_async(
+        args=[doc_id, str(dest), mime_type, str(active_org.id)], task_id=doc_id
+    )
 
     return _doc_to_out(doc)
 
@@ -101,12 +105,22 @@ async def upload_document(
 @router.get("/", response_model=DocumentPage)
 async def list_documents(
     current_user: CurrentUser,
+    active_org: ActiveOrg,
     db: DBSession,
     skip: int = Query(0, ge=0, description="Items to skip"),
     limit: int = Query(20, ge=1, le=100, description="Page size (max 100)"),
 ):
-    """Return a paginated list of the caller's documents."""
-    base_q = select(Document).where(Document.owner_id == current_user.id)
+    """Return a paginated list of the active org's documents.
+
+    Legacy documents with ``org_id=NULL`` uploaded before multi-tenancy was
+    enabled are still shown to their original owner.
+    """
+    base_q = select(Document).where(
+        or_(
+            Document.org_id == active_org.id,
+            (Document.org_id.is_(None)) & (Document.owner_id == current_user.id),
+        )
+    )
     total = await db.scalar(select(func.count()).select_from(base_q.subquery()))
     result = await db.execute(
         base_q.order_by(Document.created_at.desc()).offset(skip).limit(limit)
@@ -122,11 +136,17 @@ async def list_documents(
 
 @router.get("/{doc_id}/download")
 async def download_document(
-    doc_id: str, request: Request, current_user: CurrentUser, db: DBSession
+    doc_id: str, request: Request, current_user: CurrentUser, active_org: ActiveOrg, db: DBSession
 ):
     """Download the original uploaded file."""
     result = await db.execute(
-        select(Document).where(Document.id == doc_id, Document.owner_id == current_user.id)
+        select(Document).where(
+            Document.id == doc_id,
+            or_(
+                Document.org_id == active_org.id,
+                (Document.org_id.is_(None)) & (Document.owner_id == current_user.id),
+            ),
+        )
     )
     doc = result.scalar_one_or_none()
     if not doc:
@@ -140,6 +160,7 @@ async def download_document(
     log_action(
         db,
         user_id=str(current_user.id),
+        org_id=str(active_org.id),
         action="document.download",
         resource_type="document",
         resource_id=doc_id,
@@ -152,10 +173,16 @@ async def download_document(
 
 
 @router.get("/{doc_id}", response_model=DocumentOut)
-async def get_document(doc_id: str, current_user: CurrentUser, db: DBSession):
+async def get_document(doc_id: str, current_user: CurrentUser, active_org: ActiveOrg, db: DBSession):
     """Get status and metadata of a specific document."""
     result = await db.execute(
-        select(Document).where(Document.id == doc_id, Document.owner_id == current_user.id)
+        select(Document).where(
+            Document.id == doc_id,
+            or_(
+                Document.org_id == active_org.id,
+                (Document.org_id.is_(None)) & (Document.owner_id == current_user.id),
+            ),
+        )
     )
     doc = result.scalar_one_or_none()
     if not doc:
@@ -165,10 +192,16 @@ async def get_document(doc_id: str, current_user: CurrentUser, db: DBSession):
 
 @router.delete("/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_document(
-    doc_id: str, request: Request, current_user: CurrentUser, db: DBSession
+    doc_id: str, request: Request, current_user: CurrentUser, active_org: ActiveOrg, db: DBSession
 ):
     result = await db.execute(
-        select(Document).where(Document.id == doc_id, Document.owner_id == current_user.id)
+        select(Document).where(
+            Document.id == doc_id,
+            or_(
+                Document.org_id == active_org.id,
+                (Document.org_id.is_(None)) & (Document.owner_id == current_user.id),
+            ),
+        )
     )
     doc = result.scalar_one_or_none()
     if not doc:
@@ -177,6 +210,7 @@ async def delete_document(
     log_action(
         db,
         user_id=str(current_user.id),
+        org_id=str(active_org.id),
         action="document.delete",
         resource_type="document",
         resource_id=doc_id,

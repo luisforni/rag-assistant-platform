@@ -1,5 +1,3 @@
-version: "3.9"
-
 # Load environment variables from .env automatically
 # Copy .env.example → .env and fill in secrets before running.
 
@@ -33,14 +31,22 @@ services:
   chromadb:
     image: chromadb/chroma:latest
     volumes:
-      - chroma_data:/chroma/chroma
+      - chroma_data:/data
     environment:
       IS_PERSISTENT: "TRUE"
       ANONYMIZED_TELEMETRY: "FALSE"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/heartbeat"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8000"]
       interval: 15s
       retries: 5
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "11434:11434"
     restart: unless-stopped
 
   # ── Database migration (runs once then exits) ──────────────────────────────
@@ -71,9 +77,18 @@ services:
       CELERY_RESULT_BACKEND: redis://redis:6379/1
       CHROMA_HOST: chromadb
       CHROMA_PORT: 8000
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      OLLAMA_BASE_URL: http://ollama:11434/v1
+      LLM_MODEL: ${LLM_MODEL:-llama3.2}
       SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
       DEBUG: ${DEBUG:-false}
+      RERANK_ENABLED: ${RERANK_ENABLED:-true}
+      RERANK_MODEL: ${RERANK_MODEL:-cross-encoder/ms-marco-MiniLM-L-6-v2}
+      CHUNK_STRATEGY: ${CHUNK_STRATEGY:-semantic}
+      CHUNK_MAX_CHARS: ${CHUNK_MAX_CHARS:-1000}
+      CHUNK_OVERLAP_SENTENCES: ${CHUNK_OVERLAP_SENTENCES:-1}
+      # Observability
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     ports:
       - "8000:8000"
     depends_on:
@@ -85,6 +100,8 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      ollama:
+        condition: service_started
     restart: unless-stopped
 
   # ── Celery Worker ──────────────────────────────────────────────────────────
@@ -101,10 +118,20 @@ services:
       CELERY_RESULT_BACKEND: redis://redis:6379/1
       CHROMA_HOST: chromadb
       CHROMA_PORT: 8000
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      OLLAMA_BASE_URL: http://ollama:11434/v1
+      LLM_MODEL: ${LLM_MODEL:-llama3.2}
       SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+      RERANK_ENABLED: ${RERANK_ENABLED:-true}
+      RERANK_MODEL: ${RERANK_MODEL:-cross-encoder/ms-marco-MiniLM-L-6-v2}
+      CHUNK_STRATEGY: ${CHUNK_STRATEGY:-semantic}
+      CHUNK_MAX_CHARS: ${CHUNK_MAX_CHARS:-1000}
+      CHUNK_OVERLAP_SENTENCES: ${CHUNK_OVERLAP_SENTENCES:-1}
+      # Observability
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     depends_on:
       - backend
+      - ollama
     restart: unless-stopped
 
   # ── Celery Flower (monitoring) ─────────────────────────────────────────────
@@ -130,13 +157,49 @@ services:
       MicrosoftAppId: ${MicrosoftAppId:-}
       MicrosoftAppPassword: ${MicrosoftAppPassword:-}
       RAG_API_URL: http://backend:8000/api/v1
-      RAG_BOT_TOKEN: ${RAG_BOT_TOKEN:-}
+      RAG_BOT_EMAIL: ${RAG_BOT_EMAIL:-bot@service.internal}
+      RAG_BOT_PASSWORD: ${RAG_BOT_PASSWORD}
       REDIS_URL: redis://redis:6379/2
     ports:
       - "3978:3978"
     depends_on:
       - backend
       - redis
+    restart: unless-stopped
+
+  # ── Prometheus ────────────────────────────────────────────────────────────
+
+  prometheus:
+    image: prom/prometheus:v2.52.0
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.enable-lifecycle"
+    ports:
+      - "9090:9090"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  # ── Grafana ───────────────────────────────────────────────────────────────
+
+  grafana:
+    image: grafana/grafana:10.4.3
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
     restart: unless-stopped
 
   # ── Frontend ───────────────────────────────────────────────────────────────
@@ -148,7 +211,7 @@ services:
       args:
         VITE_API_URL: /api/v1
     ports:
-      - "3000:80"
+      - "3002:80"
     depends_on:
       - backend
     restart: unless-stopped
@@ -157,3 +220,6 @@ volumes:
   postgres_data:
   redis_data:
   chroma_data:
+  prometheus_data:
+  grafana_data:
+  ollama_data:

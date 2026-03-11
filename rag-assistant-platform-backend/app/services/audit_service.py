@@ -21,6 +21,7 @@ def log_action(
     *,
     user_id: str,
     action: str,
+    org_id: str | None = None,
     resource_type: str | None = None,
     resource_id: str | None = None,
     detail: dict[str, Any] | None = None,
@@ -33,6 +34,7 @@ def log_action(
     """
     entry = AuditLog(
         user_id=user_id,
+        org_id=org_id,
         action=action,
         resource_type=resource_type,
         resource_id=resource_id,

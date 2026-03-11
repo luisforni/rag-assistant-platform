@@ -6,7 +6,7 @@ import re
 
 from sqlalchemy import select
 
-from app.api.deps import CurrentUser, DBSession
+from app.api.deps import CurrentUser, DBSession, TokenDep
 from app.core.config import settings
 from app.core.limiter import limiter
 from app.core.security import (
@@ -16,6 +16,8 @@ from app.core.security import (
     get_password_hash,
     verify_password,
 )
+from app.core.token_denylist import is_revoked, revoke
+from app.models.organization import OrgRole, Organization, OrganizationMember
 from app.models.user import User
 from app.services.audit_service import log_action
 
@@ -78,6 +80,18 @@ async def register(payload: UserCreate, db: DBSession):
         hashed_password=get_password_hash(payload.password),
     )
     db.add(user)
+    await db.flush()  # populate user.id before creating the org
+
+    # Auto-create a personal workspace so the new user has an org from day 1.
+    personal_org = Organization(
+        name=f"{payload.full_name}'s Workspace",
+        slug=f"personal-{str(user.id)[:8]}",
+        is_personal=True,
+    )
+    db.add(personal_org)
+    await db.flush()  # populate personal_org.id
+
+    db.add(OrganizationMember(org_id=personal_org.id, user_id=user.id, role=OrgRole.OWNER))
     await db.commit()
     await db.refresh(user)
     return UserOut(
@@ -117,22 +131,42 @@ async def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends
 
 @router.post("/refresh", response_model=Token)
 async def refresh_tokens(body: RefreshRequest, db: DBSession):
-    """Exchange a valid refresh token for a new access + refresh token pair."""
+    """Exchange a valid refresh token for a new access + refresh token pair.
+
+    The supplied refresh token is immediately revoked after use (token rotation),
+    so each refresh token can only be used once.
+    """
     payload = decode_token(body.refresh_token, expected_type="refresh")
     if payload is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired refresh token",
         )
+
+    # Reject already-revoked tokens (replayed or post-logout tokens)
+    old_jti: str | None = payload.get("jti")
+    if old_jti and await is_revoked(old_jti):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token has already been used or revoked",
+        )
+
     user_id: str = payload.get("sub", "")
     result = await db.execute(select(User).where(User.id == user_id))
     user: User | None = result.scalar_one_or_none()
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
-    return Token(
+
+    new_tokens = Token(
         access_token=create_access_token(str(user.id)),
         refresh_token=create_refresh_token(str(user.id)),
     )
+
+    # Rotate: revoke the consumed refresh token so it cannot be replayed
+    if old_jti:
+        await revoke(old_jti, exp=int(payload["exp"]))
+
+    return new_tokens
 
 
 @router.get("/me", response_model=UserOut)
@@ -147,9 +181,39 @@ async def get_me(current_user: CurrentUser) -> UserOut:
     )
 
 
+class LogoutRequest(BaseModel):
+    refresh_token: str | None = None
+
+
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(request: Request, current_user: CurrentUser, db: DBSession):
-    """Record logout in the audit log. Client must discard tokens locally."""
+async def logout(
+    request: Request,
+    token: TokenDep,
+    body: LogoutRequest,
+    current_user: CurrentUser,
+    db: DBSession,
+):
+    """Revoke the current access token and (optionally) the refresh token.
+
+    The client should send the refresh token in the request body so both
+    tokens are invalidated server-side immediately.  Tokens are added to a
+    Redis denylist that expires them naturally when their TTL runs out.
+    """
+    # Revoke access token
+    access_payload = decode_token(token, expected_type="access")
+    if access_payload:
+        access_jti: str | None = access_payload.get("jti")
+        if access_jti:
+            await revoke(access_jti, exp=int(access_payload["exp"]))
+
+    # Revoke refresh token if supplied
+    if body.refresh_token:
+        refresh_payload = decode_token(body.refresh_token, expected_type="refresh")
+        if refresh_payload:
+            refresh_jti: str | None = refresh_payload.get("jti")
+            if refresh_jti:
+                await revoke(refresh_jti, exp=int(refresh_payload["exp"]))
+
     log_action(
         db,
         user_id=str(current_user.id),
